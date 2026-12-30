@@ -18,6 +18,7 @@ package preemption
 
 import (
 	"cmp"
+	"slices"
 
 	v1 "k8s.io/api/core/v1"
 	policy "k8s.io/api/policy/v1"
@@ -125,16 +126,12 @@ func FilterVictimsWithPDBViolation[T Victim](victims []T, pdbs []*policy.PodDisr
 	pdbsAllowed := make([]int32, len(pdbs))
 	podIsViolating := func(pod *v1.Pod) bool {
 		violating := false
+		var podLabels labels.Labels = labels.Set(pod.Labels)
 		for i, pdb := range pdbs {
 			if pdb.Namespace != pod.Namespace {
 				continue
 			}
-			selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
-			if err != nil {
-				// This object has an invalid selector, it does not match the pod
-				continue
-			}
-			if !selector.Matches(labels.Set(pod.Labels)) {
+			if !labelSelectorMatches(pdb.Spec.Selector, podLabels) {
 				continue
 			}
 
@@ -188,4 +185,54 @@ func FilterVictimsWithPDBViolation[T Victim](victims []T, pdbs []*policy.PodDisr
 // getPodDisruptionBudgets returns all pod disruption budgets from the provided lister.
 func getPodDisruptionBudgets(pdbLister policylisters.PodDisruptionBudgetLister) ([]*policy.PodDisruptionBudget, error) {
 	return pdbLister.List(labels.Everything())
+}
+
+// labelSelectorMatches reports whether ps matches ls. The result is the same as
+// converting ps with metav1.LabelSelectorAsSelector and calling Matches on it:
+// a nil selector matches nothing, an empty selector matches everything, and an
+// invalid selector matches nothing.
+//
+// MatchLabels and MatchExpressions are evaluated directly before ps is
+// converted, so non-matching selectors are rejected without allocating.
+// Surviving selectors are validated and matched via LabelSelectorAsSelector.
+func labelSelectorMatches(ps *metav1.LabelSelector, ls labels.Labels) bool {
+	if ps == nil {
+		return false
+	}
+	if ls == nil {
+		ls = labels.Set(nil)
+	}
+	for k, v := range ps.MatchLabels {
+		if val, ok := ls.Lookup(k); !ok || val != v {
+			return false
+		}
+	}
+	for _, expr := range ps.MatchExpressions {
+		switch expr.Operator {
+		case metav1.LabelSelectorOpIn:
+			val, ok := ls.Lookup(expr.Key)
+			if !ok || !slices.Contains(expr.Values, val) {
+				return false
+			}
+		case metav1.LabelSelectorOpNotIn:
+			if len(expr.Values) == 0 {
+				return false
+			}
+			if val, ok := ls.Lookup(expr.Key); ok && slices.Contains(expr.Values, val) {
+				return false
+			}
+		case metav1.LabelSelectorOpExists:
+			if len(expr.Values) != 0 || !ls.Has(expr.Key) {
+				return false
+			}
+		case metav1.LabelSelectorOpDoesNotExist:
+			if len(expr.Values) != 0 || ls.Has(expr.Key) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	s, err := metav1.LabelSelectorAsSelector(ps)
+	return err == nil && s.Matches(ls)
 }
